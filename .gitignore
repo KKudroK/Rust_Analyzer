@@ -1,0 +1,33 @@
+# Captures and analysis reports
+*.core
+*.core.*
+manifest*.json
+capture/
+captures/
+report/
+reports/
+analysis.json
+input.json
+runtime.json
+code.json
+artifacts.json
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local editor and operating-system files
+AGENTS.md
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Build outputs
+build/
+dist/
+target/
+*.egg-info/
