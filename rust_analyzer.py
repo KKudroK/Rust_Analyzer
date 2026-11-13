@@ -27,6 +27,7 @@ from typing import Mapping
 import argparse
 import base64
 import copy
+import codecs
 import dataclasses
 import hashlib
 import ipaddress
@@ -1482,6 +1483,8 @@ def prepare_input(core: Path, manifest: Path, *, limits: InputLimits | None = No
             pass
         routing = select_backend(memory.capture, images, rust)
         yield PreparedInput(memory, images, rust, routing)
+        # Validate the entire analysis session, including reads after preparation.
+        memory.verify_unchanged()
 
 
 # ============================================================================
@@ -1560,20 +1563,20 @@ class StateReader:
         except (MemoryReadError, ValueError):
             return None
 
-    def pieces(self, start, end):
-        """Captured bytes of [start, end) as contiguous (address, data) runs; holes split runs."""
-        runs, cursor = [], start
-        step = self.memory.max_read_size
+    def pieces(self, start, end, overlap=1024):
+        """Bounded windows; retain boundary context only across contiguous bytes."""
+        cursor, tail, previous_end = start, b'', None
+        step = min(self.memory.max_read_size, 1 << 20)
         while cursor < end:
             size = min(step, end - cursor)
             result = self.memory.read_va_partial(cursor, size)
             for fragment in result.fragments:
-                if runs and runs[-1][0] + len(runs[-1][1]) == fragment.address:
-                    runs[-1] = (runs[-1][0], runs[-1][1] + fragment.data)
-                else:
-                    runs.append((fragment.address, fragment.data))
+                prefix = tail if previous_end == fragment.address else b''
+                data = prefix + fragment.data
+                yield fragment.address - len(prefix), data
+                tail = data[-overlap:] if overlap else b''
+                previous_end = fragment.address + len(fragment.data)
             cursor += size
-        return runs
 
     def u64(self, address):
         data = self.read(address, 8)
@@ -2353,7 +2356,7 @@ class Allocation:
     size: int           # usable bytes
     chunk: int
     arena: str
-    state: str          # live | free_bin | free_tcache | free_fastbin | top
+    state: str          # live | free_bin | free_tcache | free_fastbin | top | unknown
 
 
 @dataclass
@@ -2365,6 +2368,7 @@ class HeapReport:
     status: str = 'not_run'
     foreign_heap: bool = False
     main_allocator: str = 'glibc'
+    unknown: list = field(default_factory=list)
 
     def __post_init__(self):
         self._starts = None
@@ -2383,29 +2387,31 @@ class HeapReport:
 
 def _walk(reader, start, end, arena):
     """Chunks from start to end; returns (chunks, reached_end)."""
-    data = reader.bulk(start, end - start)
-    if data is None:
-        return [], False
-    chunks, offset = [], 0
-    while offset + 16 <= len(data):
-        size = struct.unpack_from('<Q', data, offset + 8)[0]
-        csize = size & ~7
-        if csize < 32 or csize % 16 or offset + csize > len(data):
-            # The top chunk may extend past captured bytes only by its own size.
+    chunks, cursor = [], start
+    # Read headers only. A large or partly missing payload must not cause a
+    # whole-arena allocation or discard already recovered headers.
+    while cursor + 16 <= end and len(chunks) < 1_000_000:
+        raw = reader.read(cursor, 16)
+        if raw is None:
             return chunks, False
-        chunks.append((start + offset, csize, size & 7))
-        offset += csize
-        if offset == len(data):
+        size = struct.unpack_from('<Q', raw, 8)[0]
+        csize = size & ~7
+        if csize < 32 or csize % 16 or cursor + csize > end:
+            return chunks, False
+        chunks.append((cursor, csize, size & 7))
+        cursor += csize
+        if cursor == end:
             return chunks, True
-    return chunks, offset == len(data)
+    return chunks, cursor == end
 
 
-def _classify(reader, chunks, arena, region_end):
-    """Live/free by the next chunk's PREV_INUSE; the last chunk is the arena top."""
+def _classify(reader, chunks, arena, region_end, reached_end=False):
+    """Do not identify the last recovered chunk as top after an interrupted walk."""
     out = []
     for i, (chunk, csize, flags) in enumerate(chunks):
         if i == len(chunks) - 1:
-            out.append(Allocation(chunk + 16, csize - 16, chunk, arena, 'top'))
+            state = 'top' if reached_end and chunk + csize == region_end else 'unknown'
+            out.append(Allocation(chunk + 16, csize - 16, chunk, arena, state))
             continue
         nxt = chunks[i + 1][2]
         state = 'live' if nxt & PREV_INUSE else 'free_bin'
@@ -2531,18 +2537,18 @@ def recover_heap(reader):
     every = []
     for arena, start, end in regions:
         chunks, ok = _walk(reader, start, end, arena)
-        if arena == 'main' and not ok and len(chunks) < 2:
-            # Not even two chunk headers chain: this heap is not glibc malloc (musl
-            # mallocng, mimalloc, jemalloc...). Leave its bytes to the byte scans.
-            report.issues.append('main heap is not in glibc malloc layout; allocator not supported')
-            report.foreign_heap = True
+        if arena == 'main' and not ok and not chunks:
+            # Missing headers cannot distinguish another allocator from a
+            # partial capture. Leave these bytes to the raw scans.
+            report.issues.append('main heap headers unavailable or not recognized as glibc; raw scan only')
             continue
         if not ok:
             report.issues.append(f'{arena}: chunk walk stopped early at {start:#x}+')
         if arena == 'main' and chunks:
             report.arenas.insert(0, dict(arena='main', heap=start, size=end - start, first_chunk=start,
-                                         top=chunks[-1][0] if ok else None))
-        every.extend(_classify(reader, chunks, arena, end))
+                                         top=chunks[-1][0] if ok else None,
+                                         walked_end=chunks[-1][0] + chunks[-1][1]))
+        every.extend(_classify(reader, chunks, arena, end, ok))
     chunk_set = {a.chunk for a in every}
     frees = set()
     for a in every:
@@ -2566,6 +2572,8 @@ def recover_heap(reader):
         state = free_state.get(a.chunk, a.state)
         if state == 'live':
             report.allocations.append(a)
+        elif state == 'unknown':
+            report.unknown.append(a)
         else:
             report.free.append(Allocation(a.address, a.size, a.chunk, a.arena, state))
     # Large requests are separate mappings that begin with an IS_MMAPPED chunk header.
@@ -2604,7 +2612,6 @@ def recover_heap(reader):
 # Every inference keeps its location and the rule that produced it.
 
 ELEMENT_SIZES = (1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64, 72, 80, 96, 128)
-TEXT = re.compile(rb'[\t\n\r\x20-\x7e]*\Z')
 
 
 @dataclass
@@ -2618,6 +2625,8 @@ class TypedObject:
     size: int | None = None
     fields: dict = field(default_factory=dict)
     rule: str = ''
+    confidence: str = 'heuristic'
+    alternatives: tuple = ()
 
 
 @dataclass
@@ -2632,38 +2641,46 @@ MAX_REGION_BYTES = 1 << 30   # pure-Python word scans; beyond this the census is
 
 
 def collect_regions(reader, heap, threads, issues=None, max_bytes=MAX_REGION_BYTES):
-    """Writable memory to search: live heap blocks, thread stacks, image data, other anon RW."""
-    regions = _collect(reader, heap, threads)
-    total, kept = 0, []
-    for region in sorted(regions, key=lambda r: {'stack': 0, 'static': 1, 'alloc': 2, 'anon': 3}[r.kind]):
-        if total + len(region.data) > max_bytes:
-            if issues is not None:
-                issues.append(f'region budget {max_bytes} bytes reached; later {region.kind} memory not searched')
+    """Budget address ranges BEFORE reading payloads; preserve readable prefixes."""
+    ranges = sorted(_collect(reader, heap, threads),
+                    key=lambda r: {'stack': 0, 'static': 1, 'alloc': 2, 'anon': 3}[r[2]])
+    used, kept = 0, []
+    for low, high, kind, label in ranges:
+        take = min(high - low, max_bytes - used)
+        if take < high - low and issues is not None:
+            issues.append(f'region budget {max_bytes} bytes reached; scan truncated at {low + take:#x}')
+        if take <= 0:
             break
-        total += len(region.data)
-        kept.append(region)
+        used += take  # Charge missing bytes too, keeping work bounded on sparse inputs.
+        run_start, buffer, captured = None, bytearray(), 0
+        for address, data in reader.pieces(low, low + take, overlap=0):
+            captured += len(data)
+            if run_start is not None and run_start + len(buffer) != address:
+                kept.append(Region(run_start, bytes(buffer), kind, label))
+                run_start, buffer = None, bytearray()
+            if run_start is None:
+                run_start = address
+            buffer.extend(data)
+        if buffer:
+            kept.append(Region(run_start, bytes(buffer), kind, label))
+        if captured < take and issues is not None:
+            issues.append(f'region {label}: {take - captured} bytes unavailable')
+        if take < high - low:
+            break
     return kept
 
 
 def _collect(reader, heap, threads):
-    regions = []
-    # Read each arena's heap once and hand out zero-copy views of its blocks.
-    buffers = []
-    for arena in heap.arenas:
-        data = reader.bulk(arena['heap'], arena['size'])
-        if data is not None:
-            buffers.append((arena['heap'], arena['heap'] + arena['size'], memoryview(data)))
-    buffers.sort()
-    starts = [b[0] for b in buffers]
+    """Describe ranges without reading any bytes."""
     for a in heap.allocations:
-        index = bisect_right(starts, a.address) - 1
-        if index >= 0 and a.address + a.size <= buffers[index][1]:
-            lo, _, view = buffers[index]
-            data = view[a.address - lo:a.address - lo + a.size]
-        else:
-            data = reader.bulk(a.address, a.size)
-        if data is not None:
-            regions.append(Region(a.address, data, 'alloc', f'alloc:{a.address:#x}'))
+        yield a.address, a.address + a.size, 'alloc', f'alloc:{a.address:#x}'
+    for a in heap.unknown:
+        yield a.address, a.address + a.size, 'anon', f'unknown_heap:{a.address:#x}'
+    for arena in heap.arenas:
+        end = arena['heap'] + arena['size']
+        if arena.get('walked_end', end) < end:
+            low = arena['walked_end']
+            yield low, end, 'anon', f'unknown_heap:{low:#x}'
     heap_ranges = []
     for arena in heap.arenas:
         heap_ranges.append((arena['heap'], arena['heap'] + arena['size']))
@@ -2671,7 +2688,7 @@ def _collect(reader, heap, threads):
     stacks = {}
     for t in threads:
         if t.stack:
-            sp = t.frames[0].sp if t.frames else t.stack[0]
+            sp = (t.frames[0].sp if t.frames else None) or t.stack[0]
             stacks[(t.stack[0], t.stack[1])] = (max(sp - 128, t.stack[0]) & ~7, t.tid)
     walked_main = any(a['arena'] == 'main' for a in heap.arenas)
     for mapping in reader.mappings:
@@ -2682,23 +2699,22 @@ def _collect(reader, heap, threads):
         key = (mapping.start, mapping.end)
         if key in stacks:
             low, tid = stacks[key]
-            for start, data in reader.pieces(low, mapping.end):
-                regions.append(Region(start, data, 'stack', f'stack:{tid}'))
+            yield low, mapping.end, 'stack', f'stack:{tid}'
             continue
         image = reader.image_of(mapping.start)
-        for start, data in reader.pieces(mapping.start, mapping.end):
-            if image:
-                regions.append(Region(start, data, 'static', f'static:{reader.image(image).path}'))
-            else:
-                label = 'heap' if mapping.path == '[heap]' else 'anon'
-                regions.append(Region(start, data, 'anon', f'{label}:{mapping.start:#x}'))
-    return regions
+        if image:
+            yield mapping.start, mapping.end, 'static', f'static:{reader.image(image).path}'
+        else:
+            label = 'heap' if mapping.path == '[heap]' else 'anon'
+            yield mapping.start, mapping.end, 'anon', f'{label}:{mapping.start:#x}'
 
 
 def _words(region):
-    usable = len(region.data) // 8 * 8
+    # Regions may begin after a capture hole. Align to virtual addresses.
+    skip = (-region.start) % 8
+    usable = max(0, (len(region.data) - skip) // 8 * 8)
     words = array('Q')
-    words.frombytes(region.data[:usable])
+    words.frombytes(region.data[skip:skip + usable])
     return words
 
 
@@ -2754,8 +2770,10 @@ def infer_objects(reader, heap, regions, profile, functions, children=()):
         cap_i = ptr_i = len_i = 0
         issues.append('no std layout profile: Vec/String/HashMap/Child inference not run')
     width = max(cap_i, ptr_i, len_i) + 1
-    owned = {}
     for region in regions:
+        skip = (-region.start) % 8
+        if skip:
+            region = Region(region.start + skip, memoryview(region.data)[skip:], region.kind, region.label)
         words = _words(region)
         n = len(words)
         for i in range(n):
@@ -2770,13 +2788,23 @@ def infer_objects(reader, heap, regions, profile, functions, children=()):
                     if element is not None:
                         location = region.start + base * 8
                         if element == 1:
-                            content = reader.read(word, min(length, 4096)) or b''
-                            if length and TEXT.match(content):
+                            content = reader.read(word, min(length, 4096)) if length else b''
+                            if content is None:
+                                issues.append(f'object candidate at {location:#x}: payload unavailable')
+                                continue
+                            try:
+                                value = codecs.getincrementaldecoder('utf-8')().decode(
+                                    content, final=len(content) == length)
+                            except UnicodeDecodeError:
+                                value = None
+                            if value and all(c.isprintable() or c in '\t\n\r' for c in value):
                                 obj = add(kind='string', type_name='alloc::string::String', location=location,
                                           holder=region.label, target=word, size=length,
                                           fields=dict(cap=cap, len=length,
-                                                      value=content[:4096].decode('utf-8', 'replace')),
-                                          rule='vec triple + utf8 text')
+                                                      value=value, preview_bytes=len(content),
+                                                      preview_truncated=len(content) < length),
+                                          alternatives=('alloc::vec::Vec<u8>', 'untyped bytes'),
+                                          rule='vec triple + printable UTF-8 preview; type is ambiguous')
                             else:
                                 obj = add(kind='vec', type_name='alloc::vec::Vec<u8>', location=location,
                                           holder=region.label, target=word, size=length,
@@ -2786,7 +2814,8 @@ def infer_objects(reader, heap, regions, profile, functions, children=()):
                             obj = add(kind='vec', type_name=f'alloc::vec::Vec<[{element} bytes]>',
                                       location=location, holder=region.label, target=word, size=length,
                                       fields=dict(cap=cap, len=length, element_size=element), rule='vec triple')
-                        owned.setdefault(word, []).append(obj.object_id)
+                        obj.fields['element_size_candidates'] = [
+                            e for e in ELEMENT_SIZES if block.size - 24 < cap * e <= block.size]
             # --- dyn fat pointer: (data, vtable) ---------------------------------
             if i + 1 < n and words[i + 1] in vtables and word:
                 vt_address = words[i + 1]
@@ -2795,15 +2824,20 @@ def infer_objects(reader, heap, regions, profile, functions, children=()):
                 location = region.start + i * 8
                 common = dict(vtable=vt_address, value_size=vt['size'], value_align=vt['align'],
                               drop=_fn(functions, vt['drop']), methods=[_fn(functions, m) for m in vt['methods']])
-                if block and word == block.address and _arc_header(reader, word):
+                if (block and word == block.address and _arc_header(reader, word)
+                        and max(16, vt['align']) + vt['size'] <= block.size
+                        and word % vt['align'] == 0):
                     offset = max(16, vt['align'])
                     strong, weak = reader.u64(word), reader.u64(word + 8)
                     add(kind='arc_dyn', type_name='alloc::sync::Arc<dyn _>', location=location,
                         holder=region.label, target=word, size=vt['size'],
-                        fields=dict(common, strong=strong, weak=weak, value=word + offset), rule='fat pointer + ArcInner')
+                        fields=dict(common, strong=strong, weak=weak, value=word + offset),
+                        alternatives=('alloc::rc::Rc<dyn _>', 'alloc::boxed::Box<dyn _>', '&dyn _'),
+                        rule='fat pointer + possible reference-count header')
                 elif block and word == block.address and block.size >= vt['size']:
                     add(kind='box_dyn', type_name='alloc::boxed::Box<dyn _>', location=location,
                         holder=region.label, target=word, size=vt['size'], fields=dict(common, value=word),
+                        alternatives=('&dyn _', 'untyped fat pointer'),
                         rule='fat pointer + block start')
                 elif block is None and reader.mapping_of(word) is not None:
                     add(kind='ref_dyn', type_name='&dyn _', location=location, holder=region.label,
@@ -2862,7 +2896,7 @@ def _hash_tables(reader, heap, region, words, L):
                    rule='ctrl bytes match items')
 
 
-def build_graph(heap, regions, objects, threads=()):
+def build_graph(heap, regions, objects, threads=(), *, complete=True):
     """Edges between live blocks, roots from non-heap memory and registers, and unreachable blocks."""
     edges, roots = {}, {}
     for thread in threads:
@@ -2877,9 +2911,10 @@ def build_graph(heap, regions, objects, threads=()):
             if target is None:
                 continue
             if region.kind == 'alloc':
-                if target.address != region.start:
-                    edges.setdefault(region.start, set()).add(target.address)
-            else:
+                source = int(region.label.split(':', 1)[1], 16)
+                if target.address != source:
+                    edges.setdefault(source, set()).add(target.address)
+            elif not region.label.startswith('unknown_heap:'):
                 roots.setdefault(target.address, set()).add(region.label)
     reachable, queue = set(roots), list(roots)
     while queue:
@@ -2894,7 +2929,8 @@ def build_graph(heap, regions, objects, threads=()):
             types.setdefault(obj.target, []).append(obj.object_id)
     unreachable = [a for a in heap.allocations if a.address not in reachable]
     return dict(edges={k: sorted(v) for k, v in edges.items()}, roots={k: sorted(v) for k, v in roots.items()},
-                reachable=len(reachable), unreachable=[a.address for a in unreachable], typed_targets=types)
+                reachable=len(reachable), unreachable=[a.address for a in unreachable], typed_targets=types,
+                complete=complete, semantics='conservative_pointer_scan')
 
 
 # ============================================================================
@@ -2959,7 +2995,7 @@ def _scan_task_vtables(data, base, starts, found):
     """Seven function starts followed by trailer/scheduler/id offsets, in one captured run."""
     words = array('Q')
     words.frombytes(data[:len(data) // 8 * 8])
-    for i in range(len(words) - FN_SLOTS - 3):
+    for i in range(len(words) - FN_SLOTS - 3 + 1):
         if words[i] not in starts or words[i + 6] not in starts:
             continue
         fns = words[i:i + FN_SLOTS]
@@ -3095,11 +3131,11 @@ def recover_runtime_state(prepared, profile=None):
     functions = FunctionIndex(reader, profile)
     issues += functions.issues
     threads = recover_threads(reader, functions, comms)
-    ends = ('outermost frame', 'stack end (no unwind info, no return address above)')
+    ends = ('outermost frame',)
     layers['threads'] = 'complete' if all(t.stop_reason in ends for t in threads) else 'partial'
     scanned = sum(1 for t in threads for f in t.frames if f.method == 'stack_scan')
     if scanned:
-        layers['threads'] += f' ({scanned} frames by stack scan)'
+        layers['threads'] = f'partial ({scanned} frames by stack scan)'
     heap = recover_heap(reader)
     issues += [f'heap: {i}' for i in heap.issues]
     layers['heap'] = heap.status
@@ -3113,16 +3149,20 @@ def recover_runtime_state(prepared, profile=None):
         layers['heap'] = f'partial: main allocator {allocators[0]} (glibc blocks only)'
         issues.append(f'heap: global allocator is {allocators[0]}; its arenas are searched as raw memory, '
                       'not walked as blocks')
-    regions = collect_regions(reader, heap, threads, issues)
+    region_issues = []
+    regions = collect_regions(reader, heap, threads, region_issues)
+    issues += region_issues
     objects, vtables, object_issues = infer_objects(reader, heap, regions, profile, functions, relatives)
     issues += object_issues
-    layers['typed_std'] = 'complete' if profile else 'not_run: no profile for this toolchain'
-    layers['dyn_objects'] = 'complete'
+    layers['typed_std'] = 'heuristic' if profile else 'not_run: no profile for this toolchain'
+    layers['dyn_objects'] = 'heuristic'
     tasks, task_vtables = recover_tasks(reader, heap, functions, objects)
     layers['tokio_tasks'] = 'heuristic' if task_vtables else 'none found'
-    graph = build_graph(heap, regions, objects, prepared.memory.threads)
-    layers['graph'] = 'complete'
-    status = 'complete' if profile and not issues and all(v.split(' (')[0] in ('complete', 'none found', 'heuristic')
+    graph = build_graph(heap, regions, objects, prepared.memory.threads,
+                        complete=not region_issues and heap.status == 'complete'
+                        and prepared.memory.capture_complete and not allocators)
+    layers['graph'] = 'conservative' if graph['complete'] else 'partial'
+    status = 'complete' if profile and not issues and all(v.split(' (')[0] in ('complete', 'none found', 'heuristic', 'conservative')
                                                           for v in layers.values()) else 'partial'
     return RuntimeStateReport(status, profile and f"rust-{profile['release']}-{profile['target']}", threads, heap,
                               objects, vtables, tasks, task_vtables, graph, regions, functions, issues, layers,
@@ -3444,6 +3484,7 @@ class _Collector:
         if key not in self.items:
             self.items[key] = artifact
         current = self.items[key]
+        current.sensitive = current.sensitive or sensitive
         if _rank(source) < _rank(current.source):
             current.source = source
         if evidence and evidence not in current.evidence and len(current.evidence) < 32:
@@ -3452,7 +3493,7 @@ class _Collector:
 
 
 def _rank(source):
-    return {'typed': 0, 'manifest': 1, 'bytes': 2, 'freed': 3}.get(source, 4)
+    return {'manifest': 0, 'typed_candidate': 1, 'bytes': 2, 'freed': 3}.get(source, 4)
 
 
 def _hex_address(text, v6):
@@ -3541,7 +3582,7 @@ def _environment(reader, threads):
     return env, strings
 
 
-def extract_artifacts(reader, heap, regions, objects, graph, threads, manifest_details, relatives=()):
+def extract_artifacts(reader, heap, regions, objects, graph, threads, manifest_details, relatives=(), issues=None):
     global _ENV_AREA
     _ENV_AREA = (0, 0)
     env_area = (0, 0)
@@ -3558,7 +3599,8 @@ def extract_artifacts(reader, heap, regions, objects, graph, threads, manifest_d
 
         return dict(address=address, holder=holder, object_id=object_id,
                     block=block.address if block else None,
-                    reachable=None if block is None else block.address not in unreachable)
+                    reachable=(None if block is None or (block.address in unreachable and not graph.get('complete', True))
+                               else block.address not in unreachable))
 
     descriptors = manifest_details.get('descriptors') or {}
     sockets = _sockets(descriptors)
@@ -3577,8 +3619,8 @@ def extract_artifacts(reader, heap, regions, objects, graph, threads, manifest_d
     for child in relatives:
         holder = child_objects.get(child.get('pid'))
         value = dict(pid=child.get('pid'), argv=child.get('argv'), executable=child.get('executable'),
-                     relation='child (std::process::Child held)' if holder else child.get('source'))
-        out.add('process', value, 'typed' if holder else 'manifest',
+                     relation='child (possible std::process::Child)' if holder else child.get('source'))
+        out.add('process', value, 'typed_candidate' if holder else 'manifest',
                 dict(source='std::process::Child', address=holder.location, holder=holder.holder,
                      object_id=holder.object_id) if holder else dict(source=child.get('source')))
     env, _ = _environment(reader, threads)
@@ -3588,26 +3630,41 @@ def extract_artifacts(reader, heap, regions, objects, graph, threads, manifest_d
         out.add('environment', dict(name=name, value=value), 'bytes', dict(source='initial stack'),
                 sensitive=bool(re.search(r'(?i)token|secret|passw|key|cred', name)))
 
-    texts = []          # (bytes, base address, holder, object_id, source)
+    typed = {}
     for obj in objects:
-        if obj.kind == 'string':
-            texts.append((obj.fields['value'].encode(), obj.target, obj.holder, obj.object_id, 'typed'))
-        elif obj.kind == 'vec' and obj.fields.get('element_size') == 1 and obj.target:
-            data = reader.read(obj.target, min(obj.fields['len'], 1 << 16))
+        if obj.kind == 'string' or (obj.kind == 'vec' and obj.fields.get('element_size') == 1):
+            typed.setdefault(obj.target, {})[obj.fields['len']] = obj
+
+    def texts():
+        # Use original captured bytes, never the display preview or re-encoded text.
+        # Always scan raw regions too: spare capacity and stale tails are evidence.
+        for region in regions:
+            if region.kind == 'alloc':
+                block = int(region.label.split(':', 1)[1], 16)
+                for length, obj in typed.get(block, {}).items():
+                    low, high = max(region.start, block), min(region.start + len(region.data), block + length)
+                    if low < high:
+                        yield (memoryview(region.data)[low - region.start:high - region.start], low,
+                               obj.holder, obj.object_id, 'typed_candidate')
+            yield region.data, region.start, region.label, None, 'bytes'
+        remaining = MAX_REGION_BYTES
+        for block in heap.free:
+            # Skip allocator links but retain the remaining captured residue.
+            if block.state == 'top' or block.size <= 16:
+                continue
+            size = min(block.size - 16, 1 << 20, remaining)
+            if size < block.size - 16 and issues is not None:
+                issues.append(f'freed block {block.address:#x}: artifact scan truncated')
+            if size <= 0:
+                break
+            remaining -= size
+            data = reader.bulk(block.address + 16, size)
+            if data is None and issues is not None:
+                issues.append(f'freed block {block.address:#x}: payload unavailable')
             if data:
-                texts.append((data, obj.target, obj.holder, obj.object_id, 'typed'))
-    typed_blocks = {t[1] for t in texts}
-    for region in regions:
-        if region.kind != 'alloc' or region.start not in typed_blocks:
-            texts.append((region.data, region.start, region.label, None, 'bytes'))
-    for block in heap.free:
-        # The first 16 user bytes hold allocator links (fd/bk, tcache next/key) after free.
-        if block.state == 'top' or block.size <= 16:
-            continue
-        data = reader.bulk(block.address + 16, min(block.size - 16, 1 << 20))
-        if data and data.strip(b'\0'):
-            texts.append((data, block.address + 16, f'freed:{block.state}:{block.address:#x}', None, 'freed'))
-    for data, base, holder, object_id, source in texts:
+                yield data, block.address + 16, f'freed:{block.state}:{block.address:#x}', None, 'freed'
+
+    for data, base, holder, object_id, source in texts():
         if not ANY_ARTIFACT.search(data):
             continue
         data = bytes(data)
@@ -3641,18 +3698,18 @@ def extract_artifacts(reader, heap, regions, objects, graph, threads, manifest_d
 
 
 class OwnershipIndex:
-    """Who holds a block: the shortest reference chain from a root to it.
+    """Bounded reference paths, never proof of Rust ownership.
 
     Roots are thread stacks and registers (named by thread), static image data
     and anonymous memory. Each step names what is known about the block: std
     types inferred for it, or the dyn object (vtable, size, method count) whose
-    value it is. A freed or unreachable block has no chain, which is itself the
-    finding.
+    value it may be. A depth limit or incomplete scan is not unreachability.
     """
 
     MAX_DEPTH = 16
 
     def __init__(self, graph, objects, threads):
+        self.complete = graph.get('complete', True)
         self.parents = {}
         for source, targets in graph['edges'].items():
             for target in targets:
@@ -3711,13 +3768,19 @@ class OwnershipIndex:
                 break
             frontier = nxt
         if found is None:
-            return dict(status='unreachable', chain=[self._step(block)])
+            if nxt:
+                return dict(status='path_limit', reason='reference path depth limit',
+                            chain=[self._step(block)])
+            return dict(status='not_observed' if self.complete else 'unknown',
+                        reason='no observed root path' if self.complete else 'incomplete graph scan',
+                        chain=[self._step(block)])
         chain, current = [], found
         while current is not None:
             chain.append(self._step(current))
             current = previous[current]
         roots = sorted(self.roots[found], key=lambda r: (not r.startswith(('stack', 'register')), r))
-        return dict(status='owned', root=self._root_label(roots[0]), other_roots=len(roots) - 1, chain=chain)
+        return dict(status='reachable_candidate', semantics='conservative_pointer_scan',
+                    root=self._root_label(roots[0]), other_roots=len(roots) - 1, chain=chain)
 
 
 # ============================================================================
@@ -3742,7 +3805,7 @@ class AnalysisReport:
     display: dict | None = None
 
     def to_dict(self):
-        return dict(rust_version=self.rust_version, status=self.status, routing=self.routing,
+        return dict(schema_version=2, rust_version=self.rust_version, status=self.status, routing=self.routing,
                     counts=self.counts, layers=self.layers, issues=list(self.issues), execution_history=False)
 
 
@@ -3823,21 +3886,26 @@ def runtime_document(state):
         heap=dict(status=heap.status, arenas=_plain(heap.arenas), issues=heap.issues,
                   live_blocks=len(heap.allocations), live_bytes=sum(a.size for a in heap.allocations),
                   free_blocks=len(heap.free),
+                  unknown_blocks=[_plain(a) for a in heap.unknown],
                   allocations=[dict(address=hex(a.address), size=a.size, arena=a.arena,
-                                    reachable=a.address not in unreachable,
+                                    reachable=(a.address not in unreachable if state.graph.get('complete', True)
+                                               or a.address not in unreachable else None),
                                     types=sorted({state.objects[i].type_name for i in
                                                   state.graph['typed_targets'].get(a.address, [])}))
                                for a in heap.allocations]),
         objects=[dict(id=o.object_id, kind=o.kind, type=o.type_name, location=hex(o.location), holder=o.holder,
                       target=hex(o.target) if o.target is not None else None, size=o.size, rule=o.rule,
+                      confidence=o.confidence, alternatives=list(o.alternatives),
                       fields=_plain(o.fields)) for o in state.objects],
         vtables={hex(k): dict(size=v['size'], align=v['align'], methods=len(v['methods']),
                               referenced=any(o.fields.get('vtable') == k for o in state.objects))
                  for k, v in state.vtables.items()},
         tasks=[_plain(t) for t in state.tasks],
-        graph=dict(edges=sum(len(v) for v in state.graph['edges'].values()), roots=len(state.graph['roots']),
+        graph=dict(complete=state.graph.get('complete', True), semantics='conservative_pointer_scan',
+                   edges=sum(len(v) for v in state.graph['edges'].values()), roots=len(state.graph['roots']),
                    reachable=state.graph['reachable'],
-                   unreachable=[dict(address=hex(a), size=_size(state.heap, a), preview=_preview(state, a))
+                   unreachable=[dict(address=hex(a), size=_size(state.heap, a), preview=_preview(state, a),
+                                     status='not_observed' if state.graph.get('complete', True) else 'unknown')
                                 for a in state.graph['unreachable']]))
 
 
@@ -3859,6 +3927,7 @@ def analyze(core, manifest, output, *, limits=None, hash_core=False, progress=No
     emit = progress or (lambda *a, **k: None)
     try:
         with prepare_input(Path(core), Path(manifest), limits=limits, hash_core=hash_core) as prepared:
+            prepared.memory.verify_unchanged()
             emit('input', prepared.routing.status)
             _write(output / 'input.json', prepared.to_dict())
             profile = load_profile(prepared.routing)
@@ -3878,10 +3947,11 @@ def analyze(core, manifest, output, *, limits=None, hash_core=False, progress=No
             code, code_issues = recover_code(state.functions.reader, state.functions, interesting)
             emit('code', 'partial' if code_issues else 'complete')
             details = prepared.memory.capture.collection.get('details', {})
+            artifact_issues = []
             artifacts = extract_artifacts(state.functions.reader, state.heap, state.regions, state.objects,
-                                          state.graph, state.threads, details, state.relatives)
+                                          state.graph, state.threads, details, state.relatives, artifact_issues)
             link_artifacts(artifacts, code)
-            emit('artifacts', 'complete')
+            emit('artifacts', 'partial' if artifact_issues else 'complete')
             _write(output / 'runtime.json', runtime_document(state))
             relevant = {k: v for k, v in code.items() if v.reasons}
             _write(output / 'code.json', dict(issues=code_issues, scanned=len(code), functions=[
@@ -3898,9 +3968,10 @@ def analyze(core, manifest, output, *, limits=None, hash_core=False, progress=No
                           tasks=len(state.tasks), unreachable_blocks=len(state.graph['unreachable']),
                           functions_scanned=len(code), artifacts=kinds)
             routing = prepared.routing
-            layers = dict(input=routing.status, **state.layers, code='partial' if code_issues else 'complete')
-            issues = tuple(prepared.to_dict()['issues']) + tuple(state.issues) + tuple(code_issues)
-            status = 'complete' if routing.status == 'selected' and state.status == 'complete' and not code_issues \
+            layers = dict(input=routing.status, **state.layers, code='partial' if code_issues else 'complete',
+                          artifacts='partial' if artifact_issues else 'complete')
+            issues = tuple(prepared.to_dict()['issues']) + tuple(state.issues) + tuple(code_issues) + tuple(artifact_issues)
+            status = 'complete' if routing.status == 'selected' and state.status == 'complete' and not issues \
                 else 'partial'
             report = AnalysisReport(routing.version, status, _json_value(routing), counts, layers, issues,
                                     display=dict(threads=state.threads, artifacts=artifacts, state=state))
@@ -3916,7 +3987,7 @@ def analyze(core, manifest, output, *, limits=None, hash_core=False, progress=No
 # ============================================================================
 # python3 rust_analyzer.py --core CORE --manifest MANIFEST --out DIRECTORY
 
-STAGES = {'input': '입력·버전 판별', 'runtime': '런타임 상태 복원', 'code': '코드 관찰', 'artifacts': '아티팩트 추출'}
+STAGES = {'input': '입력 및 버전 판별', 'runtime': '런타임 상태 복원', 'code': '코드 관찰', 'artifacts': '아티팩트 추출'}
 
 
 def _short(value, limit=96):
@@ -3928,11 +3999,13 @@ def _owner_line(artifact):
     contexts = [e.get('context') for e in artifact.evidence if isinstance(e, dict) and e.get('context')]
     if not contexts:
         return None
-    best = next((c for c in contexts if c['status'] == 'owned'), contexts[0])
+    best = next((c for c in contexts if c['status'] == 'reachable_candidate'), contexts[0])
     if best['status'] == 'freed':
         return f"해제된 블록 ({best['allocator_state']})"
-    if best['status'] == 'unreachable':
-        return '참조 없음 (누수·잔존)'
+    if best['status'] == 'not_observed':
+        return '검사 범위에서 루트 경로 미발견'
+    if best['status'] in ('unknown', 'path_limit'):
+        return '참조 경로 미확인: ' + best.get('reason', best['status'])
     if best['status'] == 'direct':
         return best['root']
     steps = [best['root']] + [(' / '.join(step['types']) or step['block']) for step in best['chain']]
@@ -3949,8 +4022,8 @@ def summarize(report, out):
         w(f'            {reason}\n')
     w('계층        ' + ', '.join(f'{k}={v}' for k, v in report.layers.items()) + '\n')
     w(f'규모        스레드 {counts["threads"]}, 프레임 {counts["frames"]}(이름 {counts["named_frames"]}), '
-      f'힙 블록 {counts["live_blocks"]}, 타입 객체 {counts["objects"]}, tokio task {counts["tasks"]}, '
-      f'참조 없는 블록 {counts["unreachable_blocks"]}\n')
+      f'힙 블록 {counts["live_blocks"]}, 타입 후보 {counts["objects"]}, tokio task 후보 {counts["tasks"]}, '
+      f'루트 경로 미발견 블록 {counts["unreachable_blocks"]}\n')
     w('\n스레드\n')
     for t in display.get('threads', []):
         chain = [f.function.label for f in t.frames if f.function.name_source != 'dynsym'][:3]
@@ -3981,16 +4054,16 @@ def summarize(report, out):
             elif kind == 'process':
                 value = f'pid={value["pid"]} {" ".join(value.get("argv") or [])}'
             reach = {e.get('reachable') for e in a.evidence if isinstance(e, dict)}
-            note = ' (참조 없음)' if reach == {False} else ''
+            note = ' (루트 경로 미발견)' if reach == {False} else ''
             code = f'  ← 코드 {a.code[0]["label"]}' if a.code else ''
             flag = ' [민감]' if a.sensitive else ''
             source = {'freed': '해제된 메모리'}.get(a.source, a.source)
             w(f'    {_short(value)}{flag}{note} ({source}){code}\n')
             owner = _owner_line(a)
             if owner:
-                w(f'        소유: {_short(owner, 110)}\n')
+                w(f'        참조 후보: {_short(owner, 110)}\n')
     if state and state.graph['unreachable']:
-        w('\n참조 없는 힙 블록 (누수·잔존 후보)\n')
+        w('\n루트 경로를 찾지 못한 힙 블록 (누수 확정 아님)\n')
         reader = state.functions.reader
         for address in state.graph['unreachable'][:10]:
             block = state.heap.find(address)
