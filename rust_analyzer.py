@@ -2117,6 +2117,7 @@ class FunctionInfo:
 class FunctionIndex:
     def __init__(self, reader, profile=None):
         self.reader = reader
+        self.format_family = _format_family(profile)
         self.signatures = (profile or {}).get('signatures', {})
         self.elves, self.frames, self.issues = {}, {}, []
         for image in reader.images.images:
@@ -2847,13 +2848,92 @@ def infer_objects(reader, heap, regions, profile, functions, children=()):
             add(**obj)
         # --- std::process::Child ----------------------------------------------
         if L and child_pids:
-            for i in range(0, len(region.data) - L['child.pid'] - 4, 4):
-                pid = struct.unpack_from('<i', region.data, i + L['child.pid'])[0] if i % 8 == 0 else None
+            for i in range(0, len(region.data) - L['child.pid'] - 4 + 1, 8):
+                pid = struct.unpack_from('<i', region.data, i + L['child.pid'])[0]
                 if pid in child_pids:
+                    fields = dict(pid=pid, argv=child_pids[pid].get('argv'))
+                    for name, offset in (('pidfd', L.get('child.pidfd')), ('stdin', L.get('child.stdin'))):
+                        raw = (bytes(region.data[i + offset:i + offset + 4])
+                               if offset is not None and i + offset + 4 <= len(region.data) else None)
+                        fields[name + '_raw'] = struct.unpack('<i', raw)[0] if raw is not None else None
+                    fields['descriptor_interpretation'] = 'raw profiled fields; Option/FD identity not established'
                     add(kind='child', type_name='std::process::Child', location=region.start + i,
-                        holder=region.label, fields=dict(pid=pid, argv=child_pids[pid].get('argv')),
+                        holder=region.label, fields=fields,
                         rule='known child pid at Child.handle.pid')
+    _reference_wrappers(reader, heap, regions, objects, profile, add)
+    if _format_family(profile):
+        candidates, format_issues = _format_objects(reader, regions, profile)
+        for candidate in candidates:
+            add(**candidate)
+        issues.extend(format_issues)
     return objects, vtables, issues
+
+
+def _reference_wrappers(reader, heap, regions, objects, profile, add):
+    """Use only the profiled Mutex<String> and ArcInner<Mutex<String>> shapes.
+
+    The profile does not locate the futex/poison fields. Preserve the header bytes
+    and mark those states unknown rather than guessing them from small integers.
+    """
+    if not profile:
+        return
+    L, sources = profile['layouts'], profile.get('layout_sources', {})
+    if ('Mutex<alloc::string::String>' not in sources.get('mutex.data', '') or
+            'ArcInner<std::sync::poison::mutex::Mutex<alloc::string::String>>' not in sources.get('arc.data', '') or
+            not all(k in L for k in ('mutex.data', 'string.vec', 'arc.data', 'arc.strong', 'arc.weak'))):
+        return
+    string_size = profile.get('sizes', {}).get('string')
+    if not string_size or not 0 <= L['mutex.data'] <= 256:
+        return
+    payloads = [o for o in objects if o.kind == 'string']
+    candidates = {}
+    for payload in payloads:
+        value = payload.location - L['string.vec']
+        mutex = value - L['mutex.data']
+        block = heap.find(mutex)
+        if block is None or value + string_size > block.address + block.size:
+            continue
+        # Requiring an allocation boundary and a surviving pointer reduces
+        # matches against arbitrary zero padding preceding an unrelated String.
+        if mutex == block.address:
+            candidates[block.address] = (payload, mutex, block, False)
+        elif mutex == block.address + L['arc.data']:
+            strong = reader.u64(block.address + L['arc.strong'])
+            weak = reader.u64(block.address + L['arc.weak'])
+            if strong is not None and weak is not None and 1 <= strong < 1 << 32 and 1 <= weak < 1 << 32:
+                candidates[block.address] = (payload, mutex, block, True)
+    if not candidates:
+        return
+    references = {}
+    for region in regions:
+        skip = (-region.start) % 8
+        view = Region(region.start + skip, memoryview(region.data)[skip:], region.kind, region.label)
+        for i, word in enumerate(_words(view)):
+            if word in candidates and word not in references:
+                references[word] = (view.start + i * 8, view.label)
+    for base, (payload, mutex, block, is_arc) in candidates.items():
+        if base not in references:
+            continue
+        header = reader.read(mutex, L['mutex.data']) if L['mutex.data'] else b''
+        if header is None:
+            continue
+        item = add(kind='mutex_string', type_name='std::sync::Mutex<alloc::string::String>',
+                   location=mutex, holder=f'alloc:{base:#x}',
+                   fields=dict(data=mutex + L['mutex.data'], payload_object=payload.object_id,
+                               header_raw=header.hex(), lock_state='unknown', poisoned=None,
+                               panic_strategy='unknown',
+                               state_reason='profile has no futex/poison offsets or panic strategy'),
+                   alternatives=('user struct containing a String',),
+                   rule='referenced allocation + profiled Mutex<String>.data + String candidate')
+        if is_arc:
+            location, holder = references[base]
+            add(kind='arc_mutex_string', type_name='alloc::sync::Arc<std::sync::Mutex<alloc::string::String>>',
+                location=location, holder=holder, target=base,
+                fields=dict(strong=reader.u64(base + L['arc.strong']), weak=reader.u64(base + L['arc.weak']),
+                            value=mutex, payload_object=item.object_id),
+                alternatives=('alloc::rc::Rc<std::sync::Mutex<alloc::string::String>>',
+                              'user struct with reference-count-like header'),
+                rule='profiled ArcInner<Mutex<String>> fields + surviving pointer + payload candidate')
 
 
 def _fn(functions, address):
@@ -3189,6 +3269,242 @@ RIP_OPCODES = {0x8D, 0x8B, 0x89, 0x3B, 0x39, 0x03, 0x2B, 0x33, 0x23, 0x0B, 0x85,
                0x29, 0x6F, 0x7F}
 MIN_LINK = 10
 
+MAX_FMT_BYTES = 1 << 17
+MAX_FMT_PARTS = 256
+
+
+def _format_family(profile):
+    """Only source-audited releases; no forward compatibility by version guess."""
+    release = (profile or {}).get('release')
+    if release in {'1.88.0', '1.90.0', '1.91.0', '1.91.1', '1.92.0'}:
+        return 'pieces'
+    if release in {'1.93.1', '1.94.0', '1.94.1', '1.95.0', '1.97.0', '1.97.1',
+                   '1.98.0', '1.99.0', '1.99.1'}:
+        return 'template'
+    return None
+
+
+def _decode_template(read, address, *, max_bytes=MAX_FMT_BYTES, max_parts=MAX_FMT_PARTS):
+    """Bounded decoder for the source-audited compact fmt template grammar.
+
+    No formatter is executed. Missing bytes and budget limits retain an explicit
+    partial result; invalid control codes or UTF-8 invalidate the candidate.
+    """
+    parts, placeholders, pos, next_arg = [], [], 0, 0
+
+    def take(n):
+        nonlocal pos
+        if pos + n > max_bytes:
+            raise EOFError('template byte budget reached')
+        data = read(address + pos, n) if n else b''
+        if data is None or len(data) != n:
+            raise EOFError('template bytes unavailable')
+        pos += n
+        return data
+
+    try:
+        for _ in range(max_parts):
+            tag = take(1)[0]
+            if tag == 0:
+                return dict(status='complete', parts=parts, placeholders=placeholders, bytes_read=pos)
+            if tag <= 0x80:
+                length = tag if tag < 0x80 else int.from_bytes(take(2), 'little')
+                if not length:
+                    raise ValueError('empty extended literal')
+                start = address + pos
+                text = take(length).decode('utf-8')
+                parts.append(dict(address=start, text=text, byte_length=length))
+                continue
+            if tag < 0xC0:
+                raise ValueError('reserved template control byte')
+            item = dict(index=next_arg, flags=None, width=None, precision=None,
+                        width_indirect=bool(tag & 16), precision_indirect=bool(tag & 32))
+            for bit, name, size in ((1, 'flags', 4), (2, 'width', 2),
+                                    (4, 'precision', 2), (8, 'index', 2)):
+                if tag & bit:
+                    item[name] = int.from_bytes(take(size), 'little')
+            if (tag & 16 and not tag & 2) or (tag & 32 and not tag & 4):
+                raise ValueError('indirect format option without index')
+            next_arg = item['index'] + 1
+            placeholders.append(item)
+        raise EOFError('template part budget reached')
+    except (EOFError, ValueError) as exc:
+        return dict(status='partial' if isinstance(exc, EOFError) else 'invalid',
+                    parts=parts, placeholders=placeholders, bytes_read=pos, issue=str(exc))
+
+
+def _format_literals(decoded, site, address, limit=MAX_FMT_PARTS):
+    if decoded['status'] != 'complete':
+        return []
+    return [dict(site=site, address=p['address'], text=p['text'],
+                 via=f'format template {address:#x}', confidence='heuristic')
+            for p in decoded['parts'][:limit] if p['text']
+            and all(c.isprintable() or c in '\t\n\r' for c in p['text'])]
+
+
+def _argument_records(reader, pointer, indices):
+    """Capture bounded Argument records without inventing the erased value type.
+
+    Test the two-word x86-64 layout as a candidate, not as a stable Rust ABI.
+    Identify the function pointer by executable mapping, not by assuming enum
+    field order. Count arguments remain raw words; no target code is called.
+    """
+    if pointer == 0 or pointer % 8 or len(indices) > MAX_FMT_PARTS:
+        return None
+    records = []
+    for index in sorted(indices):
+        if not 0 <= index < MAX_FMT_PARTS:
+            return None
+        raw = reader.read(pointer + index * 16, 16)
+        if raw is None:
+            return None
+        words = struct.unpack('<QQ', raw)
+        formatters = [dict(address=word, possible_value_address=words[1-i])
+                      for i, word in enumerate(words) if (reader.load_of(word) or (0, 0, 0))[2] & 1]
+        records.append(dict(index=index, address=pointer + index * 16, raw_words=list(words),
+                            record_size_assumption=16,
+                            formatter_candidates=formatters, value_type='unknown'))
+    return records
+
+
+def decode_format_arguments(reader, address, profile):
+    """Return validated layout candidates, not a claim of an identified Rust type.
+
+    These private repr(Rust) fields have no offsets in the shipped profiles.
+    Try their possible field orders and expose the selected order explicitly.
+    Only referenced, readable arrays/templates are accepted. Erased argument
+    values and old Placeholder enum fields are never interpreted as known types.
+    """
+    family = _format_family(profile)
+    if family == 'template':
+        raw = reader.read(address, 16)
+        if raw is None:
+            return []
+        words, out = struct.unpack('<QQ', raw), []
+        for template_i, args_i in ((0, 1), (1, 0)):
+            template, args = words[template_i], words[args_i]
+            if not template or not _readonly(reader, template):
+                continue
+            common = dict(representation='template',
+                          field_offsets_candidate=dict(template=template_i * 8, args=args_i * 8),
+                          template=template, args_word=args)
+            if args & 1:
+                length = args >> 1
+                if length > 65535:
+                    continue
+                data = reader.read(template, length) if length else b''
+                if data is None:
+                    continue
+                try:
+                    text = data.decode('utf-8')
+                except UnicodeDecodeError:
+                    continue
+                out.append(dict(common, representation='tagged_literal', status='complete',
+                                parts=[dict(address=template, text=text, byte_length=length)],
+                                arguments=[], placeholders=[]))
+                continue
+            decoded = _decode_template(reader.read, template)
+            if decoded['status'] != 'complete' or not decoded['placeholders']:
+                continue
+            normal = {p['index'] for p in decoded['placeholders']}
+            indices = normal | {p[k] for p in decoded['placeholders']
+                                for k in ('width', 'precision') if p[k + '_indirect']}
+            records = _argument_records(reader, args, indices)
+            if records is None or any(not r['formatter_candidates'] for r in records if r['index'] in normal):
+                continue
+            out.append(dict(common, **decoded, arguments=records,
+                            argument_values='unresolved erased types; formatter addresses are candidates'))
+        return out
+    if family != 'pieces':
+        return []
+    raw = reader.read(address, 48)
+    if raw is None:
+        return []
+    words, out = struct.unpack('<6Q', raw), []
+    for pieces_i in (0, 2, 4):
+        ptr, count = words[pieces_i:pieces_i + 2]
+        if not ptr or not 1 <= count <= MAX_FMT_PARTS or not _readonly(reader, ptr):
+            continue
+        pieces, bytes_read = [], 0
+        for index in range(count):
+            pair = reader.read(ptr + index * 16, 16)
+            if pair is None:
+                break
+            text_ptr, size = struct.unpack('<QQ', pair)
+            if size > 65535 or bytes_read + size > MAX_FMT_BYTES or size and not _readonly(reader, text_ptr):
+                break
+            bytes_read += size
+            data = reader.read(text_ptr, size) if size else b''
+            if data is None:
+                break
+            try:
+                text = data.decode('utf-8')
+            except UnicodeDecodeError:
+                break
+            pieces.append(dict(address=text_ptr, text=text, byte_length=size))
+        if len(pieces) != count:
+            continue
+        for args_i in (0, 2, 4):
+            if args_i == pieces_i:
+                continue
+            fmt_i = 6 - args_i - pieces_i
+            args, argc = words[args_i:args_i + 2]
+            fmt, fmtc = words[fmt_i:fmt_i + 2]
+            if not args or args % 8 or argc > MAX_FMT_PARTS:
+                continue
+            if fmt and (fmt % 8 or fmtc > MAX_FMT_PARTS or not _readonly(reader, fmt)):
+                continue
+            if not fmt and count not in (argc, argc + 1):
+                continue
+            records = _argument_records(reader, args, set(range(argc)))
+            if records is None or argc and not any(r['formatter_candidates'] for r in records):
+                continue
+            if fmt and fmtc and reader.read(fmt, 1) is None:
+                continue
+            out.append(dict(representation='pieces', status='partial' if fmt else 'complete',
+                            field_offsets_candidate=dict(pieces=pieces_i * 8, args=args_i * 8, fmt=fmt_i * 8),
+                            parts=pieces, arguments=records, pieces=ptr, args=args,
+                            format_options=dict(address=fmt, count=fmtc if fmt else None,
+                                                status='unresolved Placeholder layout' if fmt else 'none'),
+                            argument_values='unresolved erased types; formatter addresses are candidates'))
+    return out
+
+
+def _format_objects(reader, regions, profile, max_probes=4096, max_candidates=256):
+    family = _format_family(profile)
+    offsets, size = ((0, 8), 16) if family == 'template' else ((0, 16, 32), 48)
+    objects, seen, cache, probes = [], set(), {}, 0
+    for region in regions:
+        skip = (-region.start) % 8
+        view = Region(region.start + skip, memoryview(region.data)[skip:], region.kind, region.label)
+        for index, word in enumerate(_words(view)):
+            if not word or not _readonly(reader, word):
+                continue
+            for offset in offsets:
+                address = view.start + index * 8 - offset
+                if address < view.start or address + size > view.start + len(view.data) or address in seen:
+                    continue
+                if probes >= max_probes:
+                    return objects, ['fmt::Arguments candidate probe budget reached']
+                probes += 1
+                seen.add(address)
+                raw = bytes(view.data[address-view.start:address-view.start+size])
+                if raw not in cache:
+                    cache[raw] = decode_format_arguments(reader, address, profile)
+                candidates = [c for c in cache[raw] if c.get('arguments') or
+                              any(p['text'] and all(ch.isprintable() or ch in '\t\n\r' for ch in p['text'])
+                                  for p in c['parts'])]
+                if not candidates:
+                    continue
+                if len(objects) >= max_candidates:
+                    return objects, ['fmt::Arguments candidate count budget reached']
+                objects.append(dict(kind='fmt_arguments', type_name='core::fmt::Arguments', location=address,
+                                    holder=region.label, fields=dict(layout_candidates=candidates,
+                                    type_identity='unconfirmed', rendered_output='not reconstructed'),
+                                    alternatives=('unrelated pointer/length fields',),
+                                    rule='version-specific format representation + readable referenced contents'))
+    return objects, []
+
 
 @dataclass
 class FunctionCode:
@@ -3241,37 +3557,42 @@ def scan_function(reader, functions, starts, start, end):
         if target in seen_literals or not _readonly(reader, target):
             continue
         seen_literals.add(target)
+        family = getattr(functions, 'format_family', None)
+        decoded = None
+        if family != 'pieces':
+            decoded = _decode_template(reader.read, target)
+            # Printable length bytes otherwise look like ordinary text. Require
+            # a complete grammar and a placeholder or non-printable prefix.
+            first = reader.read(target, 1)
+            if decoded['status'] == 'complete' and (decoded['placeholders'] or
+                    first and (first[0] < 32 or first[0] == 0x80)):
+                observed = _format_literals(decoded, start + i, target)
+                if observed:
+                    literals.extend(observed)
+                    continue
+        if family != 'template':
+            observed = _pieces(reader, start + i, target)
+            if observed:
+                literals.extend(observed)
+                continue
         data = reader.read(target, 256) or reader.read(target, 32)
-        text = PRINTABLE.match(data or b'')
-        if text and len(ALNUM_RE.findall(text[0])) >= 3:
-            literals.append(dict(site=start + i, address=target, text=text[0].decode('latin-1')))
-        else:
-            literals.extend(_template(start + i, target, data or b'') or _pieces(reader, start + i, target))
+        if data:
+            # Decode only the valid, printable UTF-8 prefix of an untyped literal.
+            text = codecs.getincrementaldecoder('utf-8')(errors='replace').decode(data, final=False)
+            end_text = next((j for j, c in enumerate(text)
+                             if c == '\ufffd' or not (c.isprintable() or c in '\t\n\r')), len(text))
+            text = text[:end_text]
+            if len(text) >= 4 and sum(c.isalnum() for c in text) >= 3:
+                literals.append(dict(site=start + i, address=target, text=text,
+                                     confidence='heuristic', length_source='printable prefix'))
     return calls, literals
 
 
-def _template(site, address, data, limit=16):
-    """Length-prefixed format template (rustc >= 1.9x fmt::Arguments): [n][n text bytes]
-    then argument markers (>= 0x80) between pieces. Decoded only when every
-    piece is printable and its length byte matches exactly."""
-    out, pos = [], 0
-    while pos < len(data) and len(out) < limit:
-        while pos < len(data) and data[pos] >= 0x80:
-            pos += 1
-        if pos >= len(data):
-            break
-        n = data[pos]
-        piece = data[pos + 1:pos + 1 + n]
-        if n == 0 or len(piece) < n or not PRINTABLE.fullmatch(piece) and n >= 4 or \
-                any(c < 0x20 and c not in (9, 10, 13) or c > 0x7e for c in piece):
-            break
-        if n >= 4:
-            out.append(dict(site=site, address=address + pos + 1, text=piece.decode('latin-1'),
-                            via=f'format template {address:#x}'))
-        pos += 1 + n
-        if pos < len(data) and data[pos] < 0x80:
-            break
-    return out
+def _template(site, address, data, limit=MAX_FMT_PARTS):
+    def read(at, n):
+        off = at - address
+        return data[off:off + n] if 0 <= off and off + n <= len(data) else None
+    return _format_literals(_decode_template(read, address), site, address, limit)
 
 
 def _pieces(reader, site, table, limit=16):
@@ -3281,10 +3602,17 @@ def _pieces(reader, site, table, limit=16):
         ptr, length = reader.u64(table + 16 * k), reader.u64(table + 16 * k + 8)
         if ptr is None or length is None or not 0 < length <= 4096 or not _readonly(reader, ptr):
             break
-        text = reader.read(ptr, min(length, 256))
-        if not text or not PRINTABLE.fullmatch(text[:256]) and not PRINTABLE.match(text):
+        raw = reader.read(ptr, length)
+        if raw is None:
             break
-        out.append(dict(site=site, address=ptr, text=text.decode('latin-1'), via=f'str table {table:#x}'))
+        try:
+            text = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            break
+        if not text or not all(c.isprintable() or c in '\t\n\r' for c in text):
+            break
+        out.append(dict(site=site, address=ptr, text=text, via=f'str table {table:#x}',
+                        confidence='heuristic', byte_length=length))
     return out
 
 
@@ -4541,6 +4869,13 @@ def runtime_document(state):
     unreachable = set(state.graph['unreachable'])
     return dict(
         status=state.status, profile=state.profile, layers=state.layers, issues=state.issues,
+        type_scope=dict(
+            format_family=getattr(state.functions, 'format_family', None),
+            fmt_arguments='layout candidates; erased values and rendered output unresolved',
+            mutex='profiled Mutex<String> payload candidates; lock and poison state unknown',
+            arc_rc='reference-count candidates; Arc versus Rc not established',
+            hashmap='RawTable candidates in recognized allocations; arbitrary allocators not established',
+            child='pid correlation and raw profiled descriptor fields; FD identity not established'),
         threads=[dict(tid=t.tid, name=t.name, leader=t.leader, syscall=t.syscall,
                       syscall_args=[hex(a) for a in t.syscall_args],
                       stack=dict(start=hex(t.stack[0]), end=hex(t.stack[1]), path=t.stack[2]) if t.stack else None,
